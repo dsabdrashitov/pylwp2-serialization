@@ -15,6 +15,7 @@ from .constants import (
     TABLE_START,
 )
 from .errors import ProtocolError
+from .lua_table import LuaTable
 from .registry import Registry
 from .writer import Writer
 
@@ -31,7 +32,7 @@ class Serializer:
             int: self._write_int,
             float: self._write_float,
             bytes: self._write_bytes,
-            dict: self._write_dict,
+            LuaTable: self._write_lua_table,
         }
 
     # ------------------------------------------------------------------
@@ -127,7 +128,7 @@ class Serializer:
             writer.write(struct.pack('<BQ', STR_I8, length))
         writer.write(val)
 
-    def _write_dict(self, val: dict, writer: Writer, seen: Dict[int, int]) -> None:
+    def _write_lua_table(self, val: LuaTable, writer: Writer, seen: Dict[int, int]) -> None:
         """Serialize a dict as a table with key-value pairs."""
         # Check for cycles using object id
         obj_id = id(val)
@@ -147,7 +148,7 @@ class Serializer:
         for k, v in val.items():
             # Prohibit None as a key – it would be mistaken for table terminator
             if k is None:
-                raise ProtocolError("dict key cannot be None (reserved for table terminator)")
+                raise ProtocolError("Mapping key cannot be None (reserved for table terminator)")
             self._serialize(k, writer, seen)
             self._serialize(v, writer, seen)
 
