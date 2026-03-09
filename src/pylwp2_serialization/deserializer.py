@@ -1,5 +1,9 @@
+"""
+Low-level deserializer for LWP protocol v2.4.
+Reconstructs Python objects from binary stream.
+"""
 import struct
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .constants import (
     NIL, FALSE, TRUE, FLOAT64,
@@ -10,7 +14,7 @@ from .constants import (
     MAX_SMALL_STR, MAX_SMALL_LNK, MAX_SMALL_INT,
     TABLE_START,
 )
-from .errors import ProtocolError, TransportError
+from .errors import ProtocolError
 from .lua_table import LuaTable
 from .registry import Registry
 from .reader import Reader
@@ -44,13 +48,13 @@ class Deserializer:
 
         Raises:
             ProtocolError: if the data violates the protocol format.
-            TransportError: if the underlying reader fails.
+            TransportError: from the underlying reader if it fails.
         """
-        # Context for current deserialization session
-        ctx = {"seen": []}  # List of already deserialized objects (for back references)
+        # List of already deserialized objects (for back references)
+        seen: List[Any] = []
 
         try:
-            return self._deserialize(reader, ctx)
+            return self._deserialize(reader, seen)
         except struct.error as e:
             # Catch packing errors and wrap as protocol errors
             raise ProtocolError(f"struct unpacking error: {e}") from e
@@ -60,18 +64,18 @@ class Deserializer:
     # Core deserialization logic
     # ------------------------------------------------------------------
 
-    def _deserialize(self, reader: Reader, ctx: Dict) -> Any:
+    def _deserialize(self, reader: Reader, seen: List[Any]) -> Any:
         """
         Internal recursive deserialization.
 
         Reads a header byte, looks up handler in dispatch table,
         and calls it to read the actual value.
         """
-        header = self._read_byte(reader)
+        header = reader.read(1)[0]  # bytes index gives int in Python
         handler = self._dispatch.get(header)
         if handler is None:
             raise ProtocolError(f"Invalid header: 0x{header:02X}")
-        return handler(reader, ctx)
+        return handler(reader, seen)
 
     # ------------------------------------------------------------------
     # Dispatch table construction
@@ -81,7 +85,7 @@ class Deserializer:
         """
         Build dispatch table mapping header bytes to handler functions.
 
-        Handlers have signature: (reader: Reader, ctx: Dict) -> Any
+        Handlers have signature: (reader: Reader, seen: List[Any]) -> Any
         """
         dispatch = dict()
 
@@ -113,15 +117,15 @@ class Deserializer:
 
         # Small strings (0x10 - 0x4F) - length encoded in header
         for i in range(MAX_SMALL_STR + 1):
-            dispatch[SMALL_STR_START + i] = self._make_small_str_reader(i)
+            dispatch[SMALL_STR_START + i] = self._make_small_str_handler(i)
 
         # Small links (0x50 - 0x8F) - registry ID encoded in header
         for i in range(MAX_SMALL_LNK + 1):
-            dispatch[SMALL_LNK_START + i] = self._make_small_lnk_reader(i)
+            dispatch[SMALL_LNK_START + i] = self._make_small_lnk_handler(i)
 
         # Small integers (0x90 - 0xFE) - value encoded in header
         for i in range(MAX_SMALL_INT + 1):
-            dispatch[SMALL_INT_START + i] = self._make_small_int_reader(i)
+            dispatch[SMALL_INT_START + i] = self._make_small_int_handler(i)
 
         # 0xFF: Table start
         dispatch[TABLE_START] = self._read_table
@@ -129,59 +133,40 @@ class Deserializer:
         return dispatch
 
     # ------------------------------------------------------------------
-    # Helper methods
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _read_byte(reader: Reader) -> int:
-        """Read exactly one byte and return as integer."""
-        data = reader.read(1)
-        if len(data) != 1:
-            raise TransportError("Unexpected end of data")
-        return data[0]  # bytes index gives int in Python
-
-    @staticmethod
-    def _read_bytes(reader: Reader, n: int) -> bytes:
-        """Read exactly n bytes."""
-        data = reader.read(n)
-        if len(data) != n:
-            raise TransportError(f"Expected {n} bytes, got {len(data)}")
-        return data
-
-    # ------------------------------------------------------------------
     # Factory methods for range handlers
     # ------------------------------------------------------------------
 
-    def _make_small_str_reader(self, length: int) -> Callable:
+    @staticmethod
+    def _make_small_str_handler(length: int) -> Callable:
         """Create a reader for small string of fixed length."""
-        def reader(_reader: Reader, _ctx: Dict) -> bytes:
-            return self._read_bytes(_reader, length)
-        return reader
+        def handler(reader: Reader, _seen: List[Any]) -> bytes:
+            return reader.read(length)
+        return handler
 
-    def _make_small_lnk_reader(self, link_id: int) -> Callable:
+    def _make_small_lnk_handler(self, link_id: int) -> Callable:
         """Create a reader for small link with fixed ID."""
-        def reader(_reader: Reader, ctx: Dict) -> Any:
-            return self._resolve_link(link_id, ctx)
-        return reader
+        def handler(_reader: Reader, seen: List[Any]) -> Any:
+            return self._resolve_link(link_id, seen)
+        return handler
 
     @staticmethod
-    def _make_small_int_reader(value: int) -> Callable:
+    def _make_small_int_handler(value: int) -> Callable:
         """Create a reader for small integer with fixed value."""
-        def reader(_reader: Reader, _ctx: Dict) -> int:
+        def handler(_reader: Reader, _seen: List[Any]) -> int:
             return value
-        return reader
+        return handler
 
     # ------------------------------------------------------------------
     # Link resolution
     # ------------------------------------------------------------------
 
-    def _resolve_link(self, link_id: int, ctx: Dict) -> Any:
+    def _resolve_link(self, link_id: int, seen: List[Any]) -> Any:
         """
         Resolve a link ID to an actual object.
 
         Args:
             link_id: Link ID (positive for registry, negative for session)
-            ctx: Deserialization context with 'seen' list
+            seen: List of already deserialized objects
 
         Returns:
             Referenced object
@@ -197,119 +182,126 @@ class Deserializer:
             return obj
         else:
             # Session link (back reference)
-            # In Lua, seen[-id] gives the object. We store objects in a list,
-            # and session IDs are 1-based negative indices: -1 -> index 0, -2 -> index 1, etc.
+            # Session IDs are 1-based negative indices: -1 -> index 0, -2 -> index 1, etc.
             idx = -link_id - 1
-            seen_list = ctx["seen"]
-            if idx < 0 or idx >= len(seen_list):
+            if idx >= len(seen):
                 raise ProtocolError(f"Broken link: Session ID {link_id} out of range")
-            return seen_list[idx]
+            return seen[idx]
 
     # ------------------------------------------------------------------
     # Primitive type readers
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _read_nil(_reader: Reader, _ctx: Dict) -> None:
+    def _read_nil(_reader: Reader, _seen: List[Any]) -> None:
         """Read nil value."""
         return None
 
     @staticmethod
-    def _read_false(_reader: Reader, _ctx: Dict) -> bool:
+    def _read_false(_reader: Reader, _seen: List[Any]) -> bool:
         """Read false boolean."""
         return False
 
     @staticmethod
-    def _read_true(_reader: Reader, _ctx: Dict) -> bool:
+    def _read_true(_reader: Reader, _seen: List[Any]) -> bool:
         """Read true boolean."""
         return True
 
-    def _read_float64(self, reader: Reader, _ctx: Dict) -> float:
+    @staticmethod
+    def _read_float64(reader: Reader, _seen: List[Any]) -> float:
         """Read 64-bit float (double)."""
-        data = self._read_bytes(reader, 8)
+        data = reader.read(8)
         return struct.unpack("<d", data)[0]
 
-    def _read_i8(self, reader: Reader, _ctx: Dict) -> int:
+    @staticmethod
+    def _read_i8(reader: Reader, _seen: List[Any]) -> int:
         """Read 8-bit signed integer."""
-        data = self._read_bytes(reader, 1)
+        data = reader.read(1)
         return struct.unpack("<b", data)[0]
 
-    def _read_i16(self, reader: Reader, _ctx: Dict) -> int:
+    @staticmethod
+    def _read_i16(reader: Reader, _seen: List[Any]) -> int:
         """Read 16-bit signed integer."""
-        data = self._read_bytes(reader, 2)
+        data = reader.read(2)
         return struct.unpack("<h", data)[0]
 
-    def _read_i32(self, reader: Reader, _ctx: Dict) -> int:
+    @staticmethod
+    def _read_i32(reader: Reader, _seen: List[Any]) -> int:
         """Read 32-bit signed integer."""
-        data = self._read_bytes(reader, 4)
+        data = reader.read(4)
         return struct.unpack("<i", data)[0]
 
-    def _read_i64(self, reader: Reader, _ctx: Dict) -> int:
+    @staticmethod
+    def _read_i64(reader: Reader, _seen: List[Any]) -> int:
         """Read 64-bit signed integer."""
-        data = self._read_bytes(reader, 8)
+        data = reader.read(8)
         return struct.unpack("<q", data)[0]
 
     # ------------------------------------------------------------------
     # String readers
     # ------------------------------------------------------------------
 
-    def _read_str_i1(self, reader: Reader, _ctx: Dict) -> bytes:
+    @staticmethod
+    def _read_str_i1(reader: Reader, _seen: List[Any]) -> bytes:
         """Read string with 8-bit length."""
-        len_data = self._read_bytes(reader, 1)
+        len_data = reader.read(1)
         length = struct.unpack("<B", len_data)[0]  # Unsigned for length
-        return self._read_bytes(reader, length)
+        return reader.read(length)
 
-    def _read_str_i2(self, reader: Reader, _ctx: Dict) -> bytes:
+    @staticmethod
+    def _read_str_i2(reader: Reader, _seen: List[Any]) -> bytes:
         """Read string with 16-bit length."""
-        len_data = self._read_bytes(reader, 2)
+        len_data = reader.read(2)
         length = struct.unpack("<H", len_data)[0]  # Unsigned for length
-        return self._read_bytes(reader, length)
+        return reader.read(length)
 
-    def _read_str_i4(self, reader: Reader, _ctx: Dict) -> bytes:
+    @staticmethod
+    def _read_str_i4(reader: Reader, _seen: List[Any]) -> bytes:
         """Read string with 32-bit length."""
-        len_data = self._read_bytes(reader, 4)
+        len_data = reader.read(4)
         length = struct.unpack("<I", len_data)[0]  # Unsigned for length
-        return self._read_bytes(reader, length)
+        return reader.read(length)
 
-    def _read_str_i8(self, reader: Reader, _ctx: Dict) -> bytes:
+    @staticmethod
+    def _read_str_i8(reader: Reader, _seen: List[Any]) -> bytes:
         """Read string with 64-bit length."""
-        len_data = self._read_bytes(reader, 8)
+        len_data = reader.read(8)
         length = struct.unpack("<Q", len_data)[0]  # Unsigned for length
-        return self._read_bytes(reader, length)
+        return reader.read(length)
 
     # ------------------------------------------------------------------
     # Link readers
     # ------------------------------------------------------------------
 
-    def _read_lnk_i1(self, reader: Reader, ctx: Dict) -> Any:
+    def _read_lnk_i1(self, reader: Reader, seen: List[Any]) -> Any:
         """Read link with 8-bit signed ID."""
-        data = self._read_bytes(reader, 1)
+        data = reader.read(1)
         link_id = struct.unpack("<b", data)[0]
-        return self._resolve_link(link_id, ctx)
+        return self._resolve_link(link_id, seen)
 
-    def _read_lnk_i2(self, reader: Reader, ctx: Dict) -> Any:
+    def _read_lnk_i2(self, reader: Reader, seen: List[Any]) -> Any:
         """Read link with 16-bit signed ID."""
-        data = self._read_bytes(reader, 2)
+        data = reader.read(2)
         link_id = struct.unpack("<h", data)[0]
-        return self._resolve_link(link_id, ctx)
+        return self._resolve_link(link_id, seen)
 
-    def _read_lnk_i4(self, reader: Reader, ctx: Dict) -> Any:
+    def _read_lnk_i4(self, reader: Reader, seen: List[Any]) -> Any:
         """Read link with 32-bit signed ID."""
-        data = self._read_bytes(reader, 4)
+        data = reader.read(4)
         link_id = struct.unpack("<i", data)[0]
-        return self._resolve_link(link_id, ctx)
+        return self._resolve_link(link_id, seen)
 
-    def _read_lnk_i8(self, reader: Reader, ctx: Dict) -> Any:
+    def _read_lnk_i8(self, reader: Reader, seen: List[Any]) -> Any:
         """Read link with 64-bit signed ID."""
-        data = self._read_bytes(reader, 8)
+        data = reader.read(8)
         link_id = struct.unpack("<q", data)[0]
-        return self._resolve_link(link_id, ctx)
+        return self._resolve_link(link_id, seen)
 
     # ------------------------------------------------------------------
     # Table reader
     # ------------------------------------------------------------------
 
-    def _read_table(self, reader: Reader, ctx: Dict) -> LuaTable:
+    def _read_table(self, reader: Reader, seen: List[Any]) -> LuaTable:
         """
         Read a Lua table.
 
@@ -317,15 +309,14 @@ class Deserializer:
         terminated by a NIL key.
         """
         table = LuaTable()
-        seen_list = ctx["seen"]
-        seen_list.append(table)  # Add to seen before reading contents (for cycles)
+        seen.append(table)  # Add to seen before reading contents (for cycles)
 
         while True:
-            key = self._deserialize(reader, ctx)
+            key = self._deserialize(reader, seen)
             if key is None:
                 # NIL key marks end of table
                 break
-            value = self._deserialize(reader, ctx)
+            value = self._deserialize(reader, seen)
             table[key] = value
 
         return table
