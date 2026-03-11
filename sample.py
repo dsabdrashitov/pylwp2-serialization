@@ -8,7 +8,6 @@ from pylwp2_serialization import (
     Codec,
     Registry,
     SerializationError,
-    ProtocolError,
     TransportError,
     LuaTable,
 )
