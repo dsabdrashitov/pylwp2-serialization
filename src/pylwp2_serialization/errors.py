@@ -13,3 +13,15 @@ class ProtocolError(SerializationError):
 class TransportError(SerializationError):
     """Raised for I/O or buffer issues (e.g., unexpected end of data)."""
     pass
+
+
+class ConversionError(SerializationError):
+    """Raised when type conversion between Python and Lua representations fails.
+
+    Used by @lwp_object decorator and internal converters when:
+    - Type mismatch (e.g., expecting int but got str)
+    - Missing required fields in dataclass
+    - Union type with no matching alternative
+    - Invalid Lua representation structure
+    """
+    pass

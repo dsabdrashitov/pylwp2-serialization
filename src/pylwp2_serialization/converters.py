@@ -2,12 +2,9 @@
 
 import types
 from typing import Any, Type, Union, get_origin, get_args
+
+from .errors import ConversionError
 from .lua_table import LuaTable
-
-
-class ConversionError(Exception):
-    """Raised when type conversion fails."""
-    pass
 
 
 def _convert_to_lua(obj: Any, encoding: str) -> Any:

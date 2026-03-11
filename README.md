@@ -1,164 +1,175 @@
-## High-Level Object Conversion
+# pylwp2-serialization
 
-The library provides a decorator `@lwp_object` for automatic conversion between Python dataclasses and Lua representation. This is useful when working with RPC calls that expect or return Lua-style objects.
+Python port of [lwp-serialization](https://github.com/dsabdrashitov/lwp-serialization) – a Lua library for binary serialization used in LWP RPC protocol (version 2.4).  
+This library allows you to serialize Python objects into a binary format that is fully compatible with the original Lua implementation, and vice versa.
 
-### Basic Usage
+## Features
+
+- Native support for `None`, `bool`, `int`, `float`, `bytes` and `LuaTable` (a Python mapping that mimics Lua tables).
+- **Registry** – register arbitrary Python objects and transmit them as lightweight references (IDs).
+- **@lwp_object** decorator – automatically convert Python dataclasses to/from Lua tables with configurable string encoding.
+- Stream‑based (`Writer`/`Reader`) and string‑based (`encode`/`decode`) APIs.
+- Full support for cyclic references and shared objects within a single serialization session.
+- Strict adherence to the LWP v2.4 protocol, ensuring interoperability with Lua.
+
+## Installation
+
+```bash
+pip install pylwp2-serialization
+```
+
+Or install from source:
+
+```bash
+git clone https://github.com/yourname/pylwp2-serialization.git
+cd pylwp2-serialization
+pip install .
+```
+
+## Quick Start
+
+### Basic types
 
 ```python
-from pylwp2_serialization import lwp_object
+from pylwp2_serialization import Codec
+
+codec = Codec()
+
+# Encode simple values
+print(codec.encode(None))      # b'\x00'
+print(codec.encode(True))      # b'\x02'
+print(codec.encode(42))        # b'\xb0'  (0x90 + 42)
+print(codec.encode(3.14))      # b'\x03\x1f\x85\xebQ\xb8\x1e\t@'
+
+# Decode back
+data = codec.encode([1, 2, 3])  # list is not directly supported – see LuaTable below
+```
+
+### Using LuaTable for arrays and dictionaries
+
+```python
+from pylwp2_serialization import LuaTable, Codec
+
+codec = Codec()
+
+# Array-like table (1‑based indices)
+arr = LuaTable({1: 10, 2: 20, 3: 30})
+data = codec.encode(arr)
+restored = codec.decode(data)
+print(restored[1])  # 10
+
+# Dictionary-like table (keys can be any hashable type)
+d = LuaTable()
+d[b'name'] = b'John'
+d[b'age'] = 30
+data = codec.encode(d)
+obj = codec.decode(data)
+print(obj[b'name'].decode())  # John
+print(obj[b'age'])             # 30
+```
+
+### Stream API (in‑memory)
+
+```python
+from pylwp2_serialization import LuaTable, StringWriter, StringReader, Codec
+
+codec = Codec()
+writer = StringWriter()
+codec.write(LuaTable({b'key': b'value'}), writer)
+raw = writer.to_bytes()
+
+reader = StringReader(raw)
+obj = codec.read(reader)
+```
+
+### Object references via Registry
+
+```python
+from pylwp2_serialization import Registry, Codec
+
+registry = Registry()
+shared = {"message": "hello"}        # any object can be registered
+registry.register(shared)            # returns an ID (e.g., 0)
+
+codec1 = Codec(registry)
+data = codec1.encode(shared)         # serialized as a small link (0x50 + ID)
+
+codec2 = Codec(registry)
+received = codec2.decode(data)
+print(received is shared)             # True – exact same object
+```
+
+### Automatic conversion with @lwp_object
+
+```python
+from pylwp2_serialization import lwp_object, Codec
 
 @lwp_object
 class Person:
     name: str
     age: int
-    tags: list[str]
+
+person = Person(name="Alice", age=25)
+
+# Convert to LuaTable and serialize
+lua_repr = person.to_lua()           # bytes keys, encoded with UTF-8
+data = Codec().encode(lua_repr)
+
+# Deserialize back to LuaTable, then to Person
+restored_table = Codec().decode(data)
+person2 = Person.from_lua(restored_table)
+print(person2.name)  # Alice
 ```
 
-The decorator automatically:
-- Makes the class a dataclass (if not already)
-- Adds `from_lua` classmethod for creating Python instances from Lua representation
-- Adds `to_lua` method for converting Python instances back to Lua representation
-
-### Working with Converted Objects
-
-```python
-# Creating a Python object normally
-person = Person(name="Alice", age=30, tags=["friend", "developer"])
-
-# Converting to Lua representation (for RPC calls)
-lua_person = person.to_lua()
-# Result: LuaTable with:
-#   b"name": b"Alice",
-#   b"age": 30,
-#   b"tags": LuaTable {1: b"friend", 2: b"developer"}
-
-# Converting back from Lua representation
-person2 = Person.from_lua(lua_person)
-assert person2.name == "Alice"
-```
-
-### Supported Types
-
-The converter handles the following Python types:
-
-- **Primitive types**: `int`, `float`, `bool`, `str`, `None`
-- **Containers**: `list[T]`, `dict[K, V]`
-- **Generic types**: `List[int]`, `Dict[str, float]`, etc.
-- **Union types**: `Union[int, str]` or `int | str` (Python 3.10+)
-- **Any type**: `Any` (passes through without conversion)
-- **Nested `@lwp_object` classes**: automatically converted recursively
-- **Other objects**: passed through (will be handled by registry during serialization)
-
-### ⚠️ Important Limitation: No Cycle Support
-
-The current implementation **does not support cyclic references**. If your object graph contains cycles (e.g., object A references B, and B references A back), calling `to_lua()` or `from_lua()` will lead to infinite recursion and stack overflow.
-
-```python
-@lwp_object
-class Node:
-    name: str
-    next: Optional['Node']  # This will cause recursion if cycles exist
-
-# This will work (linear list):
-node1 = Node("first", None)
-node2 = Node("second", node1)
-node2.to_lua()  # OK - no cycles
-
-# This will cause infinite recursion:
-node1.next = node2  # Create a cycle
-node1.to_lua()  # ❌ RecursionError!
-```
-
-If you need to serialize cyclic structures, use the low-level serializer/deserializer directly, which supports cycles through session references.
-
-### Encoding Support
-
-String encoding can be specified at class level:
+You can also specify a custom string encoding:
 
 ```python
 @lwp_object(encoding='cp1251')
-class RussianText:
-    title: str
-    content: str
-```
-
-Encoding resolution order:
-1. `encoding` specified in `@lwp_object(encoding='...')`
-2. `_encoding` parameter passed to `from_lua`/`to_lua`
-3. Default UTF-8 (if nothing specified)
-
-```python
-# Override encoding at call time
-lua_text = text.to_lua(_encoding='koi8-r')
-text2 = RussianText.from_lua(lua_text, _encoding='koi8-r')
-```
-
-### Nested Objects Example
-
-```python
-@lwp_object(encoding='cp1251')
-class Author:
+class RussianPerson:
     name: str
-    email: str
-
-@lwp_object
-class Book:
-    title: str
-    author: Author  # nested object, uses its own encoding
-    tags: list[str]
-
-# All conversions work automatically with proper encodings
-book = Book(
-    title="Python Programming",
-    author=Author(name="Иван Петров", email="ivan@example.com"),
-    tags=["programming", "python"]
-)
-
-lua_book = book.to_lua()  # title: UTF-8, author.name: cp1251
+    age: int
 ```
 
-### Error Handling
+## API Overview
 
-Conversion errors raise `ConversionError`:
+### `Codec(registry=None)`
+High‑level interface combining `Serializer` and `Deserializer`.
+- `encode(obj) -> bytes`
+- `decode(data: bytes) -> Any`
+- `write(obj, writer: Writer) -> None`
+- `read(reader: Reader) -> Any`
 
-```python
-from pylwp2_serialization import ConversionError
+### `Registry()`
+Bidirectional mapping between objects and integer IDs.
+- `register(obj) -> int | None` – returns ID (new or existing).
+- `unregister(obj) -> None`
+- `get_id(obj) -> int | None`
+- `get_obj(id: int) -> Any`
+- `clear()`
 
-try:
-    person = Person.from_lua(invalid_data)
-except ConversionError as e:
-    print(f"Conversion failed: {e}")
-    # e.g., "Failed to convert field 'age' of Person: Cannot convert str to int"
-```
+### `LuaTable([iterable])`
+Mutable mapping that mimics Lua tables.
+- Keys can be any hashable type (including other `LuaTable` instances).
+- Equality and hashing are based on object identity (like in Lua).
+- Preserves insertion order.
 
-Common error cases:
-- Type mismatch (e.g., expecting `int` but got `str`)
-- Missing required fields (fields without defaults)
-- Union type where value matches none of the options
-- Invalid Lua representation structure
+### `StringWriter()` / `StringReader(data)`
+In‑memory implementations of `Writer` and `Reader` protocols.
+- `StringWriter().write(bytes)` / `to_bytes() -> bytes`
+- `StringReader(data).read(n) -> bytes`
 
-### Union Types Example
+### `@lwp_object(cls, *, encoding=None)`
+Class decorator that adds `from_lua` and `to_lua` methods.
+- `to_lua(_encoding=None) -> LuaTable`
+- `classmethod from_lua(lua_obj, _encoding=None) -> cls`
 
-```python
-from typing import Union
+### Exceptions
+All inherit from `SerializationError`:
+- `ProtocolError` – invalid binary data.
+- `TransportError` – I/O or buffer issues.
+- `ConversionError` – type conversion failures in `@lwp_object`.
 
-@lwp_object
-class Flexible:
-    value: Union[int, str, list[float]]
+## Links
 
-# All of these work:
-f1 = Flexible(value=42)
-f2 = Flexible(value="hello")
-f3 = Flexible(value=[1.1, 2.2, 3.3])
-
-# This raises ConversionError (no matching type):
-f4 = Flexible(value=object())
-```
-
-### Implementation Notes
-
-- The decorator uses `get_type_hints()` to properly resolve forward references
-- Generic types are handled via `get_origin()` and `get_args()` from the `typing` module
-- Union types are tried in order until one succeeds
-- The converter functions (`_convert_to_lua` and `_convert_from_lua`) are internal and should not be called directly
-- **Cyclic references are not supported** and will cause infinite recursion
+- [Original Lua library](https://github.com/dsabdrashitov/lwp-serialization)
+- [LWP protocol documentation](https://github.com/dsabdrashitov/lwp-serialization/blob/master/README.md) (in the original repo)

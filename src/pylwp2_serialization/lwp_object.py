@@ -1,7 +1,9 @@
 from dataclasses import dataclass, is_dataclass, fields
 from typing import Type, TypeVar, Any, Optional, Callable, Union, get_type_hints
+
+from .errors import ConversionError
 from .lua_table import LuaTable
-from .converters import _convert_to_lua, _convert_from_lua, ConversionError
+from .converters import _convert_to_lua, _convert_from_lua
 
 T = TypeVar('T')
 DEFAULT_ENCODING = 'utf-8'
